@@ -1129,33 +1129,24 @@ where
             .with_hashed_state(Some(hashed_state)))
     }
 
-    /// Converts a task outcome into a job outcome, recomputing serially when the task returned
-    /// a root that does not match the block header. A state-root-task bug then costs latency
-    /// instead of marking a valid block invalid; if the serial root also mismatches, validation
-    /// rejects the block.
+    /// Converts a task outcome into a job outcome.
+    ///
+    /// hl: upstream compares the task root against the block header and recomputes serially on a
+    /// mismatch. HyperEVM headers carry a zero state root, so that comparison would never match
+    /// and would force a serial recomputation on every block; the task result is taken as-is.
     fn verified_sparse_outcome(
         &self,
         block: &RecoveredBlock<N::Block>,
-        output: &BlockExecutionOutput<N::Receipt>,
         outcome: StateRootComputeOutcome,
     ) -> ProviderResult<StateRootJobOutcome> {
         let outcome = StateRootJobOutcome::new(outcome.state_root, outcome.trie_updates);
-        if outcome.state_root == block.header().state_root() {
-            publish_sparse_trie(
-                &self.pending_trie_rx,
-                &self.overlay_manager,
-                block.hash(),
-                outcome.state_root,
-            );
-            return Ok(outcome)
-        }
-        warn!(
-            target: "engine::tree::state_root_strategy",
-            state_root = ?outcome.state_root,
-            block_state_root = ?block.header().state_root(),
-            "State root task returned incorrect state root, recomputing serially"
+        publish_sparse_trie(
+            &self.pending_trie_rx,
+            &self.overlay_manager,
+            block.hash(),
+            outcome.state_root,
         );
-        self.compute_serial(output)
+        Ok(outcome)
     }
 }
 
@@ -1183,7 +1174,7 @@ where
     ) -> ProviderResult<StateRootJobOutcome> {
         if self.timeout.is_none() {
             return match self.handle.state_root() {
-                Ok(outcome) => self.verified_sparse_outcome(block, &output, outcome),
+                Ok(outcome) => self.verified_sparse_outcome(block, outcome),
                 Err(err) => {
                     debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
                     self.compute_serial(&output)
@@ -1194,7 +1185,7 @@ where
         let timeout = self.timeout.expect("checked above");
         let task_rx = self.handle.take_state_root_rx();
         let fallback_rx = match task_rx.recv_timeout(timeout) {
-            Ok(Ok(outcome)) => return self.verified_sparse_outcome(block, &output, outcome),
+            Ok(Ok(outcome)) => return self.verified_sparse_outcome(block, outcome),
             Ok(Err(err)) => {
                 debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
                 self.serial_fallback(output)?
@@ -1212,23 +1203,16 @@ where
 
         loop {
             if let Ok(Ok(outcome)) = task_rx.try_recv() {
+                // hl: the header state root is always zero, so the task result cannot be
+                // checked against it and is accepted as-is.
                 let outcome = StateRootJobOutcome::new(outcome.state_root, outcome.trie_updates);
-                if outcome.state_root == block.header().state_root() {
-                    publish_sparse_trie(
-                        &self.pending_trie_rx,
-                        &self.overlay_manager,
-                        block.hash(),
-                        outcome.state_root,
-                    );
-                    return Ok(outcome)
-                }
-                // A wrong task root falls through to the serial fallback already racing below.
-                warn!(
-                    target: "engine::tree::state_root_strategy",
-                    state_root = ?outcome.state_root,
-                    block_state_root = ?block.header().state_root(),
-                    "State root task returned incorrect state root, using serial fallback"
+                publish_sparse_trie(
+                    &self.pending_trie_rx,
+                    &self.overlay_manager,
+                    block.hash(),
+                    outcome.state_root,
                 );
+                return Ok(outcome)
             }
 
             match fallback_rx.try_recv() {
